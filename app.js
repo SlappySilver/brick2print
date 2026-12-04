@@ -3,9 +3,9 @@ import { COLORS } from './colors.js';
 import { multiFilamentSettings, projectFile } from './export3mf.js';
 import { buildBed, showPlate } from './viewer.js';
 import { pack } from './layout.js';
-import { getJSON, once, setDeadline, tabId } from './net.js';
+import { getJSON, once, setDeadline, tabId, workerLibs } from './net.js';
 import { memoryForPageMB, workerCount, projectNeedMB, listNeedMB } from './limits.js';
-import { createPool } from './pool.js';
+import { createPool, supportFailed } from './pool.js';
 
 const $ = (id) => document.getElementById(id);
 // a number input's value held to its min and max (shown back in the box); unreadable -> its default
@@ -44,7 +44,7 @@ const bucket = (sn) => sn.toLowerCase().slice(0, 3).replace(/[^a-z0-9]/g, '') ||
 async function resolveSet(query) {
   const q = query.trim();
   if (!q) throw new Error('Type a set number (like 10696) or part of a set name.');
-  const index = await loadIndex().catch(() => { throw new Error('The set list could not be loaded. Check your connection and try again.'); });
+  const index = await loadIndex().catch(() => { throw new Error(navigator.onLine === false ? "You're offline, and the list of sets isn't saved on this device yet. Connect once to look sets up." : 'The set list could not be loaded. Check your connection and try again.'); });
   const lower = q.toLowerCase();
   const exact = index.find((r) => r[0].toLowerCase() === lower) || index.find((r) => r[0].toLowerCase() === lower + '-1');
   if (exact) return exact[0];
@@ -55,7 +55,7 @@ async function resolveSet(query) {
 
 async function fromBuiltIn(query, withSpares) {
   const sn = await resolveSet(query);
-  const shard = await getJSON(`data/sets/${bucket(sn)}.json`).catch(() => { throw new Error('The set data could not be loaded. Check your connection and try again.'); });
+  const shard = await getJSON(`data/sets/${bucket(sn)}.json`).catch(() => { throw new Error(navigator.onLine === false ? "You're offline, and this set's data isn't saved on this device. Sets you have built before still work; connect to build this one." : 'The set data could not be loaded. Check your connection and try again.'); });
   const set = shard[sn];
   if (!set) throw new Error(`Set ${sn} has no parts list yet.`);
   const lines = set.p.filter((row) => withSpares || !row[3]).map(([part, col, qty, , name]) => ({ part, ldraw: part, name, colour: colourOf(String(col)), qty }));
@@ -122,7 +122,8 @@ const loadDecisions = once(() => getJSON('bambu/decisions.json'));
 // load and a big part seconds to minutes to check, which would freeze the page.
 // One core left for the page; fewer workers when the device has little memory (each holds three.js and a parts
 // loader). pool.js settles every job a worker held whenever it goes away, whatever the route (audit/test_pool.mjs).
-const pool = createPool(() => new Worker('site_worker.js', { type: 'module', name: JSON.stringify({ imports: JSON.parse(document.querySelector('script[type="importmap"]').textContent).imports, tab: tabId }) }), workerCount(navigator));   // three.js's URLs, and this tab's id for its build deadline (net.js)
+const imports = JSON.parse(document.querySelector('script[type="importmap"]').textContent).imports;
+const pool = createPool(() => new Worker('site_worker.js', { type: 'module', name: JSON.stringify({ imports, tab: tabId }) }), workerCount(navigator));   // three.js's URLs, and this tab's id for its build deadline (net.js)
 // a part's mesh (null: not in LDraw); throws if it could not be loaded at all
 const partCache = new Map();
 // Each id is resolved to its LDraw file names first, so printed variants of one shape (3069bpr0001, 3069bpr0002 ->
@@ -131,6 +132,7 @@ const shapeCache = new Map();
 // Every job goes this way: an error answer is thrown, never taken for a result (pool.js has already re-sent a job
 // whose worker went away).
 // run: pool.run, or a build's session run so its deadline can give its jobs up without touching anyone else's.
+let builds = 0;
 const job = (kind, data, run = pool.run) => run(kind, data).then((r) => { if (r?.error) throw Object.assign(new Error(r.error), { missingFiles: r.missingFiles }); return r; });
 function loadShape(file, run) {
   if (!shapeCache.has(file)) shapeCache.set(file, job('load', { part: file }, run).catch((e) => { shapeCache.delete(file); throw e; }));
@@ -149,10 +151,10 @@ function supported(g, v, run) {   // v: this build's decisions list, or null whe
   if (!supportCache.has(g.name)) {
     supportCache.set(g.name, (async () => {
       const s = v?.[g.name] === 'plain' ? { mesh: g.mesh, note: 'prints as is (checked in Bambu Studio)', before: 0, after: 0, unserved: 0 } : await job('support', { mesh: g.mesh }, run).then((r) => (r?.mesh ? r : Promise.reject(new Error('no shape came back'))))
-        .catch((e) => ({ mesh: g.mesh, note: 'support check failed: ' + e.message, unserved: 1 }));   // fails in words, with the part's own shape
+        .catch((e) => supportFailed(g.mesh, e.message));   // fails in words, with the part's own shape
       // decided without the checked list, or the check failed (here, in the worker or in the pool: all say it this
       // way): decide again next build, never remember a failure as the answer
-      if (!v || s.note?.startsWith('support check failed')) supportCache.delete(g.name);
+      if (!v || s.failed) supportCache.delete(g.name);
       return { name: g.name, mesh: s.mesh, support: s };
     })());
   }
@@ -182,6 +184,8 @@ const sum = (o) => { for (const [k, v] of Object.entries(o)) $('s-' + k).textCon
 // Both memory refusals are estimates (limits.js), so each offers "Build anyway". Passing the rough up-front one still
 // stops at the exact one after loading, which offers its own; neither pass is remembered past the next build.
 let pass = { list: false, exact: false }, offered = null;
+// The permission belongs to the exact input it was offered for: anything that decides what is built withdraws it.
+function revokeAnyway() { $('anyway').hidden = true; pass = { list: false, exact: false }; }
 async function build() {
   const force = pass; pass = { list: false, exact: false };
   const btn = $('go');
@@ -190,7 +194,9 @@ async function build() {
   // Each answer moves both limits on (the worker jobs here, library retries in net.js), so a slow device that keeps
   // going is never cut off. The session's jobs are this build's alone.
   const STALL = 10 * 60 * 1000;
+  const buildNo = ++builds;
   const jobs = pool.session({ stallMs: STALL, why: 'the build made no progress for 10 minutes', onAlive: () => setDeadline(Date.now() + STALL) });
+  const run = (kind, data) => jobs.run(kind, { ...data, build: buildNo });   // workers see a new build (parts.js newBuild)
   try {
     const spares = $('spares').checked;
     const scale = num('scale') / 100, gap = num('gap'), bed = num('bed');
@@ -221,11 +227,11 @@ async function build() {
         const [l, i] = queue.shift();
         setRow(i, 'wait', 'loading');
         let failed = '', incomplete = false;
-        const g = await loadPart(l.ldraw, l.name, jobs.run).catch((e) => { failed = e.message; incomplete = !!e.missingFiles; return null; });
-        l.geom = g && (fins ? await supported(g, decisions, jobs.run) : g);
+        const g = await loadPart(l.ldraw, l.name, run).catch((e) => { failed = e.message; incomplete = !!e.missingFiles; return null; });
+        l.geom = g && (fins ? await supported(g, decisions, run) : g);
         if (!g && incomplete) { setRow(i, 'bad', 'not printable: ' + failed); notPrintable++; }   // the library lacks part of it: no retry helps
-        else if (!g && failed) { setRow(i, 'bad', 'load failed: ' + failed); unloaded++; }
-        else if (!g) { setRow(i, 'bad', 'not in LDraw'); missing++; }
+        else if (!g && failed) { setRow(i, 'bad', navigator.onLine === false ? 'not saved on this device (offline)' : 'load failed: ' + failed); unloaded++; }
+        else if (!g) { setRow(i, 'bad', navigator.onLine === false ? "not in this device's copy of the library (offline)" : 'not in LDraw'); missing++; }
         else if (!fins || !l.geom.support || l.geom.support.note === 'prints as is') setRow(i, 'ok', 'ready');
         else setRow(i, l.geom.support.unserved ? 'skip' : 'ok', l.geom.support.note);
         done++; status(`Loading parts ${done} / ${lines.length}`);
@@ -278,7 +284,7 @@ async function build() {
       lastName = base + '.3mf';
       $('dl').hidden = false;
     }
-    status(`Done: ${plateCount} plate${plateCount === 1 ? '' : 's'}${missing ? `, ${missing} part(s) not in the library` : ''}${notPrintable ? `, ${notPrintable} part(s) not printable (pieces missing from the library)` : ''}${unloaded ? `, ${unloaded} part(s) could not be downloaded (build again to retry)` : ''}${tooBig.length ? `, ${tooBig.length} too big for the bed` : ''} (marked in the table below).${decisionsMissing ? ' The list of parts checked in Bambu Studio could not be loaded, so this build gave every part automatic supports; build again to retry.' : ''}`);
+    status(`Done: ${plateCount} plate${plateCount === 1 ? '' : 's'}${missing ? `, ${missing} part(s) not in the library` : ''}${notPrintable ? `, ${notPrintable} part(s) not printable (pieces missing from the library)` : ''}${unloaded ? (navigator.onLine === false ? `, ${unloaded} part(s) not saved on this device (you're offline: connect and build again)` : `, ${unloaded} part(s) could not be downloaded (build again to retry)`) : ''}${tooBig.length ? `, ${tooBig.length} too big for the bed` : ''} (marked in the table below).${decisionsMissing ? ' The list of parts checked in Bambu Studio could not be loaded, so this build gave every part automatic supports; build again to retry.' : ''}`);
   } catch (e) {
     status(e.message || String(e));
   } finally {
@@ -361,7 +367,7 @@ function renderPlateTabs(list) {
 function selectTab(which) {
   const set = which === 'set';
   $('tab-set').setAttribute('aria-selected', set); $('tab-list').setAttribute('aria-selected', !set);
-  $('pane-set').hidden = !set; $('pane-list').hidden = set;
+  $('pane-set').hidden = !set; $('pane-list').hidden = set; revokeAnyway();
 }
 
 $('setnum').value = store.get('s2p.set');
@@ -370,6 +376,8 @@ getJSON('data/meta.json').then((m) => { $('datainfo').textContent = `${m.sets.to
 $('tab-set').onclick = () => selectTab('set');
 $('tab-list').onclick = () => selectTab('list');
 $('go').onclick = build;
+// set number, list text, and every option that changes the size of the job (spares, fins, scale, gap, bed)
+for (const id of ['setnum', 'listtext', 'spares', 'fins', 'scale', 'gap', 'bed']) for (const ev of ['input', 'change']) $(id).addEventListener(ev, revokeAnyway);
 $('anyway').onclick = () => { pass = { list: true, exact: offered === 'exact' }; build(); };
 $('fit').onclick = buildFitTest;
 for (const b of document.querySelectorAll('[data-fit]')) b.onclick = () => reportFit(b.dataset.part, b.dataset.fit);
@@ -378,10 +386,25 @@ showFit();
 function showBed(size) { buildBed(size); $('viewnote').textContent = `Empty plate (${size} × ${size} mm). Find a set or paste a list, then Build plates.`; }
 $('bed').onchange = () => showBed(num('bed'));
 $('dl').onclick = () => save(lastFile, lastName);
-$('file').onchange = async (e) => { const f = e.target.files[0]; if (f) { $('listtext').value = await f.text(); } };
+$('file').onchange = async (e) => { const f = e.target.files[0]; if (f) { $('listtext').value = await f.text(); revokeAnyway(); } };
 const drop = $('drop');
 drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = async (e) => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) $('listtext').value = await f.text(); };
+drop.ondrop = async (e) => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) { $('listtext').value = await f.text(); revokeAnyway(); } };
+// ---- saved for use without a connection (sw.js; the Install control is in index.html, so it works before this
+// script loads). Only a published copy registers it: unstamped (the source folder) the address has no ?v= and the page
+// stays a plain page. A refused service worker (private mode, storage off) also leaves a plain page.
+const SW = 'sw.js';
+if ('serviceWorker' in navigator && SW.includes('?v=') && navigator.onLine !== false) {
+  // a new version still waiting (Chrome sometimes leaves it waiting after its skipWaiting): ask it again once this page is quiet
+  navigator.serviceWorker.register(SW).then((g) => setTimeout(() => g.waiting?.postMessage({ activate: 1 }), 3000)).catch(() => {});
+  // the page's version (so its files are kept while it is open), and the jsDelivr files this page loaded (on a first
+  // visit, before the worker was in control) and those its workers import: saved, so the app opens and builds offline
+  const keep = () => navigator.serviceWorker.controller?.postMessage({ page: SW.split('?v=')[1], keep: [...performance.getEntriesByType('resource').map((e) => e.name), ...workerLibs(imports)] });
+  if (navigator.serviceWorker.controller) keep(); else navigator.serviceWorker.addEventListener('controllerchange', keep, { once: true });
+}
+const showOnline = () => { $('offline').hidden = navigator.onLine !== false; };
+addEventListener('online', showOnline); addEventListener('offline', showOnline); showOnline();
+
 document.documentElement.dataset.ready = '1';   // index.html shows a message if this never happens (three.js or a script failed to load)
 $('loadfail').hidden = true;   // shown by index.html's 25 s timer on a slow connection: the app did start

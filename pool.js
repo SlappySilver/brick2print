@@ -14,11 +14,15 @@
 // next job once every worker has been retired.
 
 /** make(): a new worker (an object with postMessage, terminate and on* handlers); size: how many to keep. */
+/** The one answer for a failed support check: the part's own shape, the words the visitor sees, and failed: true.
+ *  Everyone who needs to know a check failed reads the flag, never the wording. */
+export const supportFailed = (mesh, why) => ({ mesh, note: 'support check failed: ' + why, unserved: 1, failed: true });
+
 export function createPool(make, size) {
   const workers = [], jobs = new Map();   // job id -> { w, kind, data, res, tries }
   let nextId = 0;
   const failed = (j, why) => (j.kind === 'support'
-    ? { mesh: j.data.mesh, note: 'support check failed: ' + why, unserved: 1 }
+    ? supportFailed(j.data.mesh, why)
     : { error: why });
 
   function retire(w, why, again = true) {

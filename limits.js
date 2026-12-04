@@ -1,17 +1,20 @@
 // What a device can take, from what the browser tells (navigator). Pure functions, so audit/test_limits.mjs checks them.
 //
-// Memory: Chrome reports navigator.deviceMemory (GB, capped at 8); Safari and Firefox don't. A touch device that
-// doesn't say is taken as a 3 GB phone (the iPhones and mid-range Androids of recent years have 3-6 GB), a desktop
+// Memory: Chrome reports navigator.deviceMemory (GB, capped at 8); Safari and Firefox don't. A phone that
+// doesn't say is taken as 3 GB (the iPhones and mid-range Androids of recent years have 3-6 GB), a desktop
 // browser that doesn't say as 8 GB. The page gets about half of it. These are guesses, not measured on a phone.
-export function deviceMemoryGB(nav) {
+// A phone is what the style sheet calls one (index.html: pointer:coarse), not "has a touch screen": touch laptops are PCs.
+// `coarse` is injectable for Node, where there is no window; in the page it defaults to the live media query.
+const pointerCoarse = () => globalThis.matchMedia?.('(pointer:coarse)').matches ?? false;
+export function deviceMemoryGB(nav, coarse = pointerCoarse()) {
   if (nav.deviceMemory) return nav.deviceMemory;
-  return nav.maxTouchPoints > 0 ? 3 : 8;
+  return coarse ? 3 : 8;
 }
-export const memoryForPageMB = (nav) => Math.round(deviceMemoryGB(nav) * 1024 / 2);
+export const memoryForPageMB = (nav, coarse) => Math.round(deviceMemoryGB(nav, coarse) * 1024 / 2);
 
 /** Worker threads: one core left for the page; fewer on small memory (each holds three.js and a parts loader). */
-export function workerCount(nav) {
-  const mem = deviceMemoryGB(nav);
+export function workerCount(nav, coarse) {
+  const mem = deviceMemoryGB(nav, coarse);
   return Math.max(1, Math.min(4, (nav.hardwareConcurrency || 2) - 1, mem <= 2 ? 1 : mem <= 4 ? 2 : 4));
 }
 

@@ -1,4 +1,4 @@
-// Serve the local LDraw library (C:\Users\Connor\tools\ldraw, or LDRAW_DIR) on 127.0.0.1:8767 from this
+// Serve the local LDraw library (LDRAW_DIR, else ../ldraw next to the repository) on 127.0.0.1:8767 from this
 // process unless something already answers there, and point parts.js at it. Every audit script calls this.
 // A server inside another audit process stops answering while that process computes (a support check can
 // hold it for minutes), so an answer must come within 2 s; otherwise this process serves its own copy on a free port.
@@ -8,7 +8,7 @@ import path from 'node:path';
 import { setLibrary } from '../parts.js';
 
 const PORT = 8767;
-const ROOT = process.env.LDRAW_DIR || 'C:/Users/Connor/tools/ldraw';
+const ROOT = process.env.LDRAW_DIR || path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..', '..', 'ldraw');   // else ldraw/ next to the repository
 const answers = (url) => fetch(url + 'LDConfig.ldr', { method: 'HEAD', signal: AbortSignal.timeout(2000) }).then((r) => r.ok).catch(() => false);
 
 export async function useLocalLibrary() {

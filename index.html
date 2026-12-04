@@ -4,6 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Brick2Print</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#d6402b">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <meta name="description" content="Turn a brick set's parts list into ready-to-print 3MF plates, sorted by colour. Free, runs in your browser.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
@@ -127,6 +131,21 @@ footer a{color:inherit}
   <header>
     <div class="brand"><div class="studs" aria-hidden="true"><i></i><i></i><i></i><i></i></div><h1>Brick2Print</h1></div>
     <p class="lede">Turn a brick set's parts list into ready-to-print 3MF plates, one batch per colour. Everything runs in your browser: parts come from the LDraw library and nothing is uploaded.</p>
+    <p class="hint"><button id="install" class="secondary" type="button" hidden>Install Brick2Print</button><span id="installhint" hidden>To install Brick2Print, tap Share, then Add to Home Screen.</span></p>
+    <script>
+    /* Install: the browser decides when it can install and says so once (beforeinstallprompt), possibly before the app's
+       scripts have loaded on a slow phone, so this listens from here. The button shows only then and never inside the
+       installed app; iPhone and iPad have no such offer, so they get the hint instead. */
+    (function () {
+      var offer = null, btn = document.getElementById('install'), hint = document.getElementById('installhint');
+      var installed = function () { return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; };
+      addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); offer = e; btn.hidden = installed(); });
+      addEventListener('appinstalled', function () { offer = null; btn.hidden = true; });
+      btn.onclick = function () { var o = offer; offer = null; btn.hidden = true; if (o) o.prompt(); };
+      hint.hidden = installed() || !(/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+    })();
+    </script>
+    <p id="offline" class="hint" role="status" hidden>You're offline. Sets and parts this device has used before still build; anything new needs a connection.</p>
   </header>
 
   <section class="card" aria-labelledby="src-h">
@@ -215,7 +234,7 @@ footer a{color:inherit}
 <script type="importmap">
 {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"}}
 </script>
-<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js" crossorigin="anonymous"></script>
 <script type="module" src="viewer.js"></script>
 <script type="module" src="app.js"></script>
 </body>

@@ -80,7 +80,38 @@ newLoader();
 const geomCache = new Map();
 
 /** Point at another copy of the LDraw library (the audit uses a local one). */
-export function setLibrary(url) { LIB = url; newLoader(); geomCache.clear(); shapeCache.clear(); }
+export function setLibrary(url) { LIB = url; newLoader(); geomCache.clear(); shapeCache.clear(); listing = undefined; listFailed = false; }
+
+// The library's file list, written at publish (scripts/list_ldraw.mjs). LDraw's loader looks for each file in parts/,
+// p/, models/ and again in lower case, so without the list most of its requests are 404s, repeated on every build
+// (three builds of set 11374 in a row drew 429 from GitHub Pages). With it, a file the list lacks is "not found" here
+// with no request, and only files that exist are asked for. No list (a library published without one, or a 404):
+// ask the server as before. A list that fails to load (refused, cut off, an HTML page) is remembered for the rest of
+// that build, which probes as before, and asked for again at the next build (newBuild). Its address carries the
+// library release (written here by scripts/list_ldraw.mjs at publish), so it is fetched once per library release: the
+// browser and sw.js keep it, and a new one comes exactly when the site is published with a new library.
+const LIST = 'files.json';
+let listing, listFailed = false, listingAsk = null;   // listing: undefined = not known yet, null = none, else a Set of paths under LIB
+function getListing() {
+  if (listing !== undefined) return listing;
+  return (listingAsk ??= fetchRetry(LIB + LIST).then(async (r) => {
+    if (r.status === 404) return (listing = null);   // published without one
+    if (!r.ok) throw new Error('the library list answered ' + r.status);
+    const a = await r.json();
+    if (!Array.isArray(a) || !a.length) throw new Error('the library list is not a list');
+    return (listing = new Set(a));
+  }).catch(() => { listFailed = true; return (listing = null); }).finally(() => { listingAsk = null; }));
+}
+/** A new build starts: a list that failed to load before is asked for again. */
+export function newBuild() { if (listFailed) { listFailed = false; listing = undefined; } }
+const here = () => globalThis.location?.href || 'http://x/';
+/** Is this library address in the list (true when there is no list)? */
+async function listed(url) {
+  const L = await getListing();
+  if (!L) return true;
+  const lib = new URL(LIB, here()).href, abs = new URL(url, here()).href.split(/[?#]/)[0];
+  return !abs.startsWith(lib) || L.has(decodeURIComponent(abs.slice(lib.length)));
+}
 
 // Library requests that failed for a reason other than "no such file": LDraw's loader probes several folders
 // and expects 404s, but a 5xx or a dropped connection means the part may load fine next time.
@@ -95,6 +126,7 @@ globalThis.fetch = async (input, init) => {
   const lib = url.startsWith(LIB) || url.startsWith(new URL(LIB, globalThis.location?.href || 'http://x/').href);
   if (!lib) return realFetch(input, init);
   const what = url.split('/').slice(-2).join('/');
+  if (!(await listed(url))) return new Response(null, { status: 404, statusText: 'not in the library list' });   // no request
   try {
     const r = await fetchRetry(input, init);
     if (!r.ok && r.status !== 404) libFailures.push(`${r.status} ${what}`);
@@ -165,6 +197,8 @@ const OTHER_SYSTEM = /^modulex\b/i;
 export async function resolvePart(id, name = '') {
   if (OTHER_SYSTEM.test(name)) return [];
   const found = [];
+  const L = await getListing();
+  if (L) return candidates(id).filter((n) => L.has('parts/' + n + '.dat'));   // the list settles it: no request
   for (const n of candidates(id)) {
     const r = await fetchRetry(LIB + 'parts/' + n + '.dat', { method: 'HEAD' });   // not the global wrapper: its failures belong to the build in progress, not to this lookup
     if (r.status === 404) continue;

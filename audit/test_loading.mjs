@@ -1,14 +1,14 @@
 // Check parts.js loadPart() against a library server that fails on purpose: only a part LDraw really lacks
 // (404 everywhere) reads as "not in LDraw" (null); a server error or a failed sub-file throws, is not cached,
 // and the next try after the fault clears loads the whole part.
-//   node audit/test_loading.mjs   (serves the local LDraw library, C:\Users\Connor\tools\ldraw or LDRAW_DIR)
+//   node audit/test_loading.mjs   (serves the local LDraw library: LDRAW_DIR, else ../ldraw next to the repository)
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import './polyfill.mjs';
 import { loadPart, setLibrary } from '../parts.js';
 
-const ROOT = process.env.LDRAW_DIR || 'C:/Users/Connor/tools/ldraw';
+const ROOT = process.env.LDRAW_DIR || path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '..', '..', 'ldraw');   // else ldraw/ next to the repository
 let fault = null, flaky = 0, gone = null, goneDelay = 0, slow = null;   // slow: paths answered 400 ms late   // gone: paths the library lacks (404 everywhere)   // flaky: share of requests answered 503 at random, as GitHub Pages does under a burst
 const gets = [];   // files downloaded (GET), to see what a load fetched   // regex of paths answered with 503
 const server = http.createServer((req, res) => {

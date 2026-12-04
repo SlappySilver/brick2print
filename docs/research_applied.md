@@ -1,8 +1,8 @@
 # Printing research applied to Brick2Print
 
 Every finding in the printing research that could bear on printed bricks or on what Brick2Print writes,
-checked against the code (2026-11-22). Sources: `SKILL` = `C:\Users\Connor\.claude\skills\fdm-printing\SKILL.md`,
-`digests/` = `C:\Users\Connor\tools\print-research\digests\`, `memory/` = the session's measured-reference notes
+checked against the code (2026-11-22). Sources: `SKILL` = the maintainer's FDM printing notes (fdm-printing/SKILL.md),
+`digests/` = the print-research tool's digests (print-research/digests/), `memory/` = the maintainer's measured-reference notes
 (lego-geometry-references.md, patterns-from-errors.md). "Measured" numbers come from `audit/out/measure_all.mjs`
 run on the meshes the site builds (before = commit d2b887c, after = this commit); slicer results are from the
 Bambu Studio CLI. Where sources disagree the row says which one was taken and why.

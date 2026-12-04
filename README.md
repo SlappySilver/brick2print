@@ -11,6 +11,22 @@ Turn a brick set's parts list into ready-to-print 3MF plates, one batch per colo
 - You download one Bambu Studio project (.3mf) with every plate in it, one filament per colour, Lego settings already set.
 - Everything runs in your browser. Nothing is uploaded.
 
+## Install it as an app
+
+Brick2Print installs from the site itself: no app store. The app has its own icon and window, runs the same code as
+the site and updates itself (a new version takes over the next time every Brick2Print window has been closed).
+
+- **Android (Chrome):** open the site and tap **Install Brick2Print** under the title (or the menu, then *Install app*).
+- **iPhone / iPad (Safari):** tap **Share**, then **Add to Home Screen**.
+- **Windows / Mac (Chrome or Edge):** click **Install Brick2Print** under the title, or the install icon in the address bar. It then opens from the Start menu or Launchpad.
+
+**Without a connection** it opens and builds whatever this device has used before: the app itself, the sets you have
+looked up, and the LDraw part files your earlier builds fetched (up to 6,000 part files, the oldest going first; the
+library's files average 16 KB, but the size a device keeps depends on which parts it built; a part is checked for
+updates after 30 days). Anything new needs a connection, and the page says so: a part it hasn't saved shows *not saved
+on this device (offline)*, and one missing from the library list this device has shows *not in this device's copy of
+the library (offline)*. Downloads (.3mf) are made on the device, so they work offline.
+
 ## Automatic supports
 
 Print with slicer supports **off**. Brick2Print decides supports by geometry:

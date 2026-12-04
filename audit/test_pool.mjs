@@ -1,6 +1,6 @@
 // Check pool.js with fake workers: whichever way a worker stops answering, every job it held settles (re-sent once
 // to another worker, then an answer in words), and nothing hangs.   node audit/test_pool.mjs
-import { createPool } from '../pool.js';
+import { createPool, supportFailed } from '../pool.js';
 
 const fails = [];
 const check = (ok, what) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`); if (!ok) fails.push(what); };
@@ -48,7 +48,7 @@ for (const [route, kill] of [
   kill(all.at(-1));                  // the first worker goes; the job moves to a new one
   kill(all.at(-1));                  // and that one too
   const s = await settled(p);
-  check(!!s && (s.v?.note?.startsWith('support check failed') || s.v?.mesh), `${route}: the held support check settles (${s ? (s.v.note || 'answered') : 'still waiting'}), ${pool.waiting} jobs left waiting`);
+  check(!!s && (s.v?.failed === true || s.v?.mesh), `${route}: the held support check settles (${s ? (s.v.note || 'answered') : 'still waiting'}), ${pool.waiting} jobs left waiting`);
   check(!s || s.v?.mesh === mesh || s.v?.note === undefined, `${route}: a failed support check keeps the part's own shape`);
   check(pool.waiting === 0, `${route}: no jobs left waiting (${pool.waiting})`);
 }
@@ -63,7 +63,7 @@ const held = [b1.run('support', { mesh }), b1.run('load', { part: '3001' }), b1.
 const other = pool.run('load', { part: '3020' });   // the fit test, sharing the stuck workers
 b1.abandon('the build took longer than 10 minutes');
 const hs = await Promise.all(held.map((p) => settled(p)));
-check(hs.every((h) => h && (h.v.error || h.v.note?.startsWith('support check failed'))), `one abandon settles all ${held.length} jobs in words (${hs.map((h) => (h ? h.v.error || h.v.note : 'still waiting')).join(' | ')})`);
+check(hs.every((h) => h && (h.v.error || h.v.failed === true)), `one abandon settles all ${held.length} jobs in words (${hs.map((h) => (h ? h.v.error || h.v.note : 'still waiting')).join(' | ')})`);
 check(all.slice(before, before + 2).every((w) => w.terminated), 'the workers holding them are stopped');
 const resent = all.slice(before + 2).flatMap((w) => w.got);
 check(resent.length === 1 && resent[0].part === '3020', `only the other flow's job is re-sent (${resent.map((m) => m.kind + ' ' + (m.part || 'mesh')).join(', ') || 'nothing'})`);
@@ -85,7 +85,7 @@ const many = [pool.run('support', { mesh }), pool.run('load', { part: 'a' }), po
 broken = true;
 all.at(-1).onerror({ message: 'crashed', preventDefault() {} });
 const ms = await Promise.all(many.map((p) => settled(p)));
-check(ms.every((m) => m && (m.v.error || m.v.note?.startsWith('support check failed'))), `a worker that can't be made: all 3 jobs settle in words (${ms.map((m) => (m ? m.v.error || m.v.note : 'still waiting')).join(' | ')})`);
+check(ms.every((m) => m && (m.v.error || m.v.failed === true)), `a worker that can't be made: all 3 jobs settle in words (${ms.map((m) => (m ? m.v.error || m.v.note : 'still waiting')).join(' | ')})`);
 check(pool.waiting === 0, `no jobs left waiting (${pool.waiting})`);
 const none = await settled(pool.run('load', { part: 'c' }));
 check(!!none?.v?.error, `a new job when no worker can be made settles in words (${none ? none.v.error : 'still waiting'})`);
@@ -107,7 +107,7 @@ check(answers.join() === 'p0,p1,p2,p3,p4', `a slow session that keeps answering 
 check(alive >= 6, `each answer moves the network deadline on too (${alive} calls, want 6)`);
 const stuck = slow.run('support', { mesh });
 const st = await settled(stuck, 400);
-check(!!st?.v?.note?.startsWith('support check failed: no progress') && all.at(-1).terminated, `a session with no answer for the limit is abandoned in words (${st ? st.v.note || st.v.error : 'still waiting'})`);
+check(st?.v?.failed === true && /no progress/.test(st.v.note) && all.at(-1).terminated, `a session with no answer for the limit is abandoned in words (${st ? st.v.note || st.v.error : 'still waiting'})`);
 slow.close();
 check(pool.waiting === 0, `no jobs left waiting (${pool.waiting})`);
 
@@ -116,5 +116,15 @@ pool = createPool(fake, 2);
 const p3 = pool.run('resolve', { part: '3001' });
 answer(all.at(-2), all.at(-2).got[0], ['3001']);
 check(JSON.stringify((await settled(p3))?.v) === '["3001"]', 'a normal answer comes through unchanged');
+// 4. a failed support check is recognised by its flag, never its wording (app.js decides whether to remember a result
+// by s.failed): every failure the pool makes carries it, and rewording the note changes nothing
+const sf = supportFailed(mesh, 'x');
+check(sf.failed === true && sf.mesh === mesh && sf.unserved === 1 && sf.note === 'support check failed: x', 'supportFailed: the flag, the own shape and the same words');
+pool = createPool(fake, 1);
+const pf = pool.run('support', { mesh });
+all.at(-1).onerror({ message: 'boom', preventDefault() {} }); all.at(-1).onerror({ message: 'boom', preventDefault() {} });
+const rf = (await settled(pf))?.v;
+const reworded = { ...rf, note: 'Could not check supports for this part' };   // someone rewords the message
+check(rf?.failed === true && reworded.failed === true && !reworded.note.startsWith('support check failed'), 'a pool-made failure carries failed: true, and still does with the wording changed');
 console.log(fails.length ? `FAIL (${fails.length})` : 'PASS');
 process.exit(fails.length ? 1 : 0);
