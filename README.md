@@ -69,6 +69,10 @@ What still needs a PC with Bambu Studio: slicing. `audit/test_project.mjs` and `
 download there; the runner has no slicer. `bambu/decisions.json` (parts that print better plain than with automatic
 supports) comes from slicing every audited part: `node audit/refresh_decisions.mjs` reruns that audit and rewrites it.
 
+## Support
+
+Brick2Print is free. If it is useful to you, you can support it on Ko-fi: https://ko-fi.com/slappysilver
+
 ## License
 
 MIT for this code. Part geometry keeps its own CC BY 2.0 licence.
