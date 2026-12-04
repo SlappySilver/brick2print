@@ -326,8 +326,18 @@ try {
     const TRIES = 30, LIMIT = 15000, res = [];
     for (let i = 0; i < TRIES; i++) {
       srv.site = SITE[A];
-      const ctx = await newCtx(), p1 = await open(ctx);
-      if (!await controlled(p1, A)) { res.push('A not in control'); await ctx.close(); continue; }
+      const ctx = await newCtx(), logs = [], t00 = Date.now();
+      ctx.on('page', (pg) => pg.on('console', (m) => logs.push(m.text())));   // kept for the diagnostic below
+      const p1 = await open(ctx);
+      if (!await controlled(p1, A)) {
+        // diagnostic only: the check still fails; this says what state the first tab was in
+        const st = await p1.evaluate(async () => {
+          const g = await navigator.serviceWorker.getRegistration();
+          return `installing=${g?.installing?.state ?? 'none'} waiting=${g?.waiting?.state ?? 'none'} active=${g?.active?.state ?? 'none'} controller=${navigator.serviceWorker.controller ? 'present' : 'absent'}`;
+        }).catch((e) => 'state unreadable: ' + e.message);
+        res.push(`A not in control (${st}; ${Date.now() - t00} ms since the context opened; last console lines: ${JSON.stringify(logs.slice(-5))})`);
+        await ctx.close(); continue;
+      }
       await p1.close();
       srv.site = SITE[B];
       const p2 = await ctx.newPage(); await p2.goto(url, { waitUntil: 'load' });
