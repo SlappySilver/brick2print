@@ -2,7 +2,7 @@
 // Bambu Studio CLI (every plate must get G-code, each on its own filament). Exits 1 on any failure.
 //   node audit/test_site.mjs [local|<url>] [desktop|phone]   (FLAKY=0.05: local server answers 5% of library requests 503)
 // local serves this checkout (or SITE_DIR, e.g. the publish workflow's _site) on a free 127.0.0.1 port (parallel runs don't collide), with ldraw/ from
-// LDRAW_DIR (default C:/Users/Connor/tools/ldraw) when the site folder has none.
+// LDRAW_DIR (default ldraw/ next to the repository) when the site folder has none.
 // Needs `npm install` in audit/ (playwright-core) and Chrome (CHROME=path to override); the browser is headless.
 // Without Bambu Studio (BAMBU=path to override; none on the publish workflow's Linux runner) the downloads are
 // checked but not sliced, and the run says so.
@@ -14,11 +14,12 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { chromium } from 'playwright-core';
+import { pointPartsAtList } from '../scripts/list_ldraw.mjs';
 import JSZip from 'jszip';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1'));
-const ROOT = path.resolve(process.env.SITE_DIR || path.join(HERE, '..'));
-const LDRAW = process.env.LDRAW_DIR || 'C:/Users/Connor/tools/ldraw';
+const REPO = path.resolve(HERE, '..');
+const LDRAW = process.env.LDRAW_DIR || path.join(HERE, '..', '..', 'ldraw');
 const CHROME = process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const BAMBU = process.env.BAMBU || 'C:/Program Files/Bambu Studio/bambu-studio.exe';
 const SLICE = fs.existsSync(BAMBU);
@@ -27,14 +28,60 @@ const [where = 'local', MODE = 'desktop'] = process.argv.slice(2);   // MODE pho
 const OUT = path.join(HERE, 'out', 'site-test', (where === 'local' ? 'local' : 'live') + (MODE === 'phone' ? '-phone' : ''));
 fs.rmSync(OUT, { recursive: true, force: true }); fs.mkdirSync(OUT, { recursive: true });
 
+// The publish workflow's steps for a site copy, in its order: copy the site's files, point parts.js at this library
+// release's file list (scripts/list_ldraw.mjs), stamp the version (scripts/stamp.mjs). Set data and the library are
+// served beside the copy, not copied.
+// The rename is scripts/list_ldraw.mjs's own (pointPartsAtList); it runs before stamping, as stamp.mjs requires.
+function listRelease(siteDir, tag) {
+  const f = path.join(siteDir, 'parts.js');
+  pointPartsAtList(f, tag);   // rewrites parts.js in place
+}
+function publishedCopy(dir, ver, libTag = 'testlib1') {
+  fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true });
+  for (const f of fs.readdirSync(REPO)) if (/\.(js|html|webmanifest)$/.test(f)) fs.copyFileSync(path.join(REPO, f), path.join(dir, f));
+  for (const d of ['icons', 'vendor', 'bambu']) fs.cpSync(path.join(REPO, d), path.join(dir, d), { recursive: true });
+  listRelease(dir, libTag);
+  const r = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'stamp.mjs'), dir, ver], { encoding: 'utf8' });
+  if (r.status !== 0 || !/sw\.js lists \d+ app files/.test(r.stdout)) throw new Error(`stamping ${ver} failed: ${r.stdout}${r.stderr}`);
+  return dir;
+}
+// local without SITE_DIR: test a copy of this checkout made the way the publish workflow makes it (the service worker
+// registers only on a stamped site), and check the plain checkout registers none (PLAIN)
+const PLAIN = where === 'local' && !process.env.SITE_DIR ? REPO : null;
+const ROOT = path.resolve(process.env.SITE_DIR || (PLAIN ? publishedCopy(path.join(HERE, 'out', 'site-test', 'published-' + MODE), 'local1') : REPO));
+
 const failures = [];
 const check = (ok, what) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`); if (!ok) failures.push(what); return ok; };
+// A build that never ends is recorded at once as a failed check naming it (not swallowed, not a bare timeout).
+// BUILD_LIMIT_MS: 20 min, the ceiling the desktop build() already uses; the phone's sets are far smaller than 11374 (took over 20 min on the runner).
+const BUILD_LIMIT = +process.env.BUILD_LIMIT_MS || 20 * 60000;
+const waitBuilt = (pg, what) => pg.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: BUILD_LIMIT, polling: 1000 })
+  .then(() => true, () => !check(false, `${what}: the build did not finish within ${BUILD_LIMIT / 1000} s (Build button still disabled)`));
+// Two screenshots as decoded pictures (canvas in the page the test already drives): different when more than 0.05 % of the pixels
+// move by over 24 of 255 in some channel, or the sizes differ. Absorbs a stray pixel on a busy machine; a blank or other view still differs.
+const PIX_FRACTION = 0.0005, PIX_LEVELS = 24;
+async function pixelsDiffer(pg, a, b) {
+  const r = await pg.evaluate(async ([x, y, lv]) => {
+    const px = async (s) => { const bmp = await createImageBitmap(await (await fetch('data:image/png;base64,' + s)).blob());
+      const c = new OffscreenCanvas(bmp.width, bmp.height), g = c.getContext('2d'); g.drawImage(bmp, 0, 0); return { w: bmp.width, h: bmp.height, d: g.getImageData(0, 0, bmp.width, bmp.height).data }; };
+    const A = await px(x), B = await px(y);
+    if (A.w !== B.w || A.h !== B.h) return { n: -1, total: 0 };
+    let n = 0, mx = 0;
+    for (let i = 0; i < A.d.length; i += 4) { const m = Math.max(Math.abs(A.d[i] - B.d[i]), Math.abs(A.d[i + 1] - B.d[i + 1]), Math.abs(A.d[i + 2] - B.d[i + 2])); if (m > lv) n++; if (m > mx) mx = m; }
+    return { n, total: A.w * A.h, mx };
+  }, [a.toString('base64'), b.toString('base64'), PIX_LEVELS]);
+  console.log(`     pictures: ${r.n < 0 ? 'sizes differ' : `${r.n} of ${r.total} pixels differ by over ${PIX_LEVELS}, largest move ${r.mx}`} (different above ${PIX_FRACTION * 100} %)`);
+  return r.n < 0 || r.n > r.total * PIX_FRACTION;
+}
 
 // Failures on purpose (local server only): a fault answers matching paths with 404/503 (after `delay` ms), or never
 // ('stall'), for `left` requests and counts its hits, so a check can prove its fault was really met.
 const faults = [];
-let url = where;
-if (where === 'local') {
+let url = where, plainUrl = null;
+const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+let LIBLIST = null;
+const libList = () => (LIBLIST ??= JSON.stringify(walk(LDRAW).map((f) => path.relative(LDRAW, f).split(path.sep).join('/')).filter((f) => f !== 'files.json').sort()));
+async function serve(ROOT) {
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
   const server = http.createServer((req, res) => {
     const rel = decodeURIComponent(new URL(req.url, 'http://x/').pathname);
@@ -43,17 +90,22 @@ if (where === 'local') {
     let p = path.join(ROOT, rel);
     // a checkout has no ldraw/ (the publish workflow adds it): serve the local library in its place
     if (rel.startsWith('/ldraw/') && !fs.existsSync(path.join(ROOT, 'ldraw'))) p = path.join(LDRAW, rel.slice(7));
+    // a published copy made here has no data/: serve the checkout's
+    if (rel.startsWith('/data/') && !fs.existsSync(path.join(ROOT, 'data'))) p = path.join(REPO, rel);
     // FLAKY=0.05: answer that share of library requests 503, as GitHub Pages does under a burst (88 times for set 11374 live)
     if (rel.startsWith('/ldraw/') && Math.random() < +(process.env.FLAKY || 0)) { res.writeHead(503).end(); return; }
+    // the publish workflow adds ldraw/files.json (scripts/list_ldraw.mjs); for the shared local library it is made here, in memory, as test_app does
+    if (rel === '/ldraw/files.json' && !fs.existsSync(p)) { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(libList()); return; }
     if (p.endsWith(path.sep) || p === ROOT) p = path.join(p, 'index.html');
-    if (!(p.startsWith(ROOT) || p.startsWith(path.resolve(LDRAW))) || !fs.existsSync(p) || !fs.statSync(p).isFile()) { res.writeHead(404).end(); return; }
+    if (!(p.startsWith(ROOT) || p.startsWith(path.resolve(LDRAW)) || p.startsWith(path.join(REPO, 'data'))) || !fs.existsSync(p) || !fs.statSync(p).isFile()) { res.writeHead(404).end(); return; }
     res.writeHead(200, { 'Content-Type': types[path.extname(p)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
     fs.createReadStream(p).pipe(res);
   });
   await new Promise((ok, no) => server.once('error', no).listen(0, '127.0.0.1', ok));
   server.unref();
-  url = `http://127.0.0.1:${server.address().port}/`;
+  return `http://127.0.0.1:${server.address().port}/`;
 }
+if (where === 'local') { url = await serve(ROOT); if (PLAIN) plainUrl = await serve(PLAIN); }
 
 // what the downloaded project holds: plates (name, objects, filament), filament colours, settings
 async function readProject(file) {
@@ -132,7 +184,7 @@ async function phoneChecks() {
     await page.fill('#setnum', sn);
     const t0 = Date.now();
     await page.click('#go');
-    await page.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 30 * 60000, polling: 1000 });
+    await waitBuilt(page, `phone: set ${sn}`);
     const st = (await page.textContent('#status')).trim(), plates = await page.locator('#platetabs button').count();
     check(/^Done/.test(st) && plates > 0, `phone: set ${sn} builds in ${((Date.now() - t0) / 1000).toFixed(0)} s: "${st}"`);
     const canvas = page.locator('#viewport canvas');
@@ -146,7 +198,7 @@ async function phoneChecks() {
     await touch('touchStart', [[cx - 30, cy], [cx + 30, cy]]); for (let k = 1; k <= 8; k++) await touch('touchMove', [[cx - 30 - k * 8, cy], [cx + 30 + k * 8, cy]]); await touch('touchEnd', []);
     await page.waitForTimeout(1200);
     const s2 = await canvas.screenshot();
-    check(Buffer.compare(s0, s1) !== 0 && Buffer.compare(s1, s2) !== 0, `phone: one finger turns the 3D view, two fingers zoom it (set ${sn})`);
+    check(await pixelsDiffer(page, s0, s1) && await pixelsDiffer(page, s1, s2), `phone: one finger turns the 3D view, two fingers zoom it (set ${sn})`);
     const dl = await Promise.all([page.waitForEvent('download', { timeout: 300000 }), page.click('#dl')]).then(([d]) => d, () => null);
     check(!!dl, `phone: set ${sn} downloads (${dl ? dl.suggestedFilename() : 'no download'})`);
   }
@@ -166,7 +218,7 @@ async function phoneChecks() {
   async function build3(dm, fill, press = '#go') {   // press: the one button that starts this build
     await p3.evaluate((d) => { window.__dm = d; }, dm);
     await fill(); await p3.click(press);
-    await p3.waitForFunction(() => !document.getElementById('go').disabled, null, { timeout: 30 * 60000, polling: 1000 }).catch(() => {});
+    await waitBuilt(p3, `phone with ${dm} GB, build by "${press}"`);
     const st = crashed ? 'tab crashed' : (await p3.textContent('#status')).trim();
     const rows = await p3.$$eval('#rows tr', (trs) => trs.map((tr) => tr.textContent));
     return { st, rows: rows.length, ready: rows.filter((t) => /ready/.test(t)).length, tabs: await p3.locator('#platetabs button').count(), anyway: await p3.isVisible('#anyway'), dl: await p3.isVisible('#dl'), ...mb(st) };
@@ -194,7 +246,89 @@ async function phoneChecks() {
   // Build anyway on the exact refusal writes the project
   const c4 = await build3(c0.need / 512, async () => {}, '#anyway');
   check(/^Done/.test(c4.st) && c4.dl && c4.tabs > 0, `phone, Build anyway on the exact refusal: "${c4.st.slice(0, 100)}", download ${c4.dl ? 'shown' : 'missing'}`);
+  // Build anyway must not outlive the input it was offered for (app.js revokeAnyway): a changed set or size option hides it and the
+  // next start is checked afresh. A tiny device refuses both sets up front (fast, nothing loaded), so B's own estimate shows it was checked.
+  await p3.click('#tab-set');
+  const d0 = await build3(0.01, bySet('10294-1'));
+  check(d0.anyway && d0.need > 0 && d0.tabs === 0, `phone, set A (10294-1) refused up front, #anyway visible (${d0.need} MB)`);
+  await p3.fill('#setnum', '11926-1');
+  check(!await p3.isVisible('#anyway'), 'phone, set number changed to B: #anyway is hidden');
+  const d1 = await build3(0.01, async () => {});   // B: starts by #go only, never on A's permission
+  check(d1.anyway && d1.need > 0 && d1.need !== d0.need && d1.tabs === 0 && !d1.dl, `phone, set B (11926-1) checked on its own and refused up front, #anyway offered again: ${d1.need} MB (A needed ${d0.need} MB)`);
+  await p3.check('#spares');
+  check(!await p3.isVisible('#anyway'), 'phone, option "Include spare parts" changed: #anyway is hidden');
+  const d2 = await build3(0.01, async () => {});
+  check(d2.anyway && d2.need > 0 && d2.tabs === 0 && !d2.dl, `phone, after the spares option: checked afresh and refused up front, #anyway offered again: ${d2.need} MB`);
+  await p3.uncheck('#spares');
+  check(!await p3.isVisible('#anyway'), 'phone, spares option changed back: #anyway is hidden');
+  const d3 = await build3(0.01, async () => {});
+  await p3.click('#tab-list');
+  check(d3.anyway && !await p3.isVisible('#anyway'), 'phone, switched to the list tab: #anyway is hidden');
+  const d4 = await build3(0.01, async () => {});   // the list tab still holds the baseplate list
+  await p3.fill('#scale', '150');
+  check(d4.anyway && !await p3.isVisible('#anyway'), 'phone, scale changed: #anyway is hidden');
+  await p3.fill('#scale', '100');
+  // the other size options, one fresh refusal each (tiny device: fast, nothing loaded)
+  for (const [what, change, undo] of [['gap', () => p3.fill('#gap', '14'), () => p3.fill('#gap', '12')], ['bed', () => p3.fill('#bed', '250'), () => p3.fill('#bed', '256')],
+    ['fins', () => p3.uncheck('#fins'), () => p3.check('#fins')]]) {
+    const r = await build3(0.01, async () => {});
+    await change();
+    check(r.anyway && !await p3.isVisible('#anyway'), `phone, ${what} changed: #anyway is hidden`);
+    await undo();
+  }
+  // the layer height changes no size: the offer stays
+  const d5 = await build3(0.01, async () => {});
+  await p3.selectOption('#layer', '0.1');
+  check(d5.anyway && await p3.isVisible('#anyway'), 'phone, layer height changed: #anyway stays (no size change)');
+  await p3.selectOption('#layer', '0.2');
+  // a list set by code, with no input event: the file picker and a dropped file
+  const plist = path.join(OUT, 'phone-list.csv');
+  const listHas = (s, what) => p3.waitForFunction((t) => document.getElementById('listtext').value.includes(t), s, { timeout: 5000 })
+    .then(() => true, () => check(false, `${what}: the file did not reach the parts list within 5 s`));
+  fs.writeFileSync(plist, 'Part,Color,Quantity\n3867,4,1\n');
+  const d6 = await build3(0.01, async () => {});
+  await p3.setInputFiles('#file', plist);
+  if (await listHas('Quantity', 'phone, file picker')) check(d6.anyway && !await p3.isVisible('#anyway'), 'phone, a list chosen with the file picker: #anyway is hidden');
+  const d7 = await build3(0.01, async () => {});
+  await p3.evaluate(() => { const dt = new DataTransfer(); dt.items.add(new File(['Part,Color,Quantity\n3867,4,1\n3001,4,1\n'], 'drop.csv', { type: 'text/csv' }));
+    document.getElementById('drop').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true })); });
+  if (await listHas('3001,4,1', 'phone, dropped file')) check(d7.anyway && !await p3.isVisible('#anyway'), 'phone, a list dropped on the page: #anyway is hidden');
+  // limits.js with no memory figure, as the page itself calls it (default: the live pointer:coarse query): this phone is coarse
+  await p3.evaluate(() => { window.__dm = 0; });
+  check(await p3.evaluate(() => import('./limits.js').then((m) => matchMedia('(pointer:coarse)').matches && m.memoryForPageMB(navigator) === 1536)), 'phone, no memory figure, coarse pointer: limits.js takes it as a 3 GB phone (1536 MB for the page)');
   await small.close(); await ctx.close();
+  // A touch-screen laptop: touch points but a fine pointer, no memory figure (Safari/Firefox give none): a PC, 8 GB
+  // (touch points set by script: Playwright's hasTouch also makes the pointer coarse, which a touch laptop's trackpad is not)
+  const lap = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  const pl = await lap.newPage();
+  await pl.addInitScript(() => { Object.defineProperty(navigator, 'deviceMemory', { get: () => undefined }); Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 10 }); });
+  await pl.goto(url, { waitUntil: 'load' });
+  const lr = await pl.evaluate(() => import('./limits.js').then((m) => ({ touch: navigator.maxTouchPoints, coarse: matchMedia('(pointer:coarse)').matches, mb: m.memoryForPageMB(navigator), w: m.workerCount({ ...navigator, hardwareConcurrency: 8, maxTouchPoints: navigator.maxTouchPoints }) })));
+  check(lr.touch > 0 && !lr.coarse && lr.mb === 4096 && lr.w === 4, `touch laptop (${lr.touch} touch points, fine pointer, no memory figure): ${lr.mb} MB for the page, ${lr.w} workers of 8 cores (want 4096, 4)`);
+  await lap.close();
+  // A failed support check is never remembered (app.js: s.failed): supports.js is served wrapped so autoSupport throws while
+  // the test says so. Build 1 fails every check in the worker (its supportFailed comes from site_worker.js's import of
+  // pool.js, so the rows' words prove that import loaded); build 2 of the same set must check again and pass.
+  const sctx = await browser.newContext({ viewport: { width: 1400, height: 900 }, serviceWorkers: 'block' });
+  let failNow = '1';
+  await sctx.route('**/__probe-fail', (r) => r.fulfill({ body: failNow, headers: { 'cache-control': 'no-store' } }));
+  await sctx.route(/\/supports\.js(\?|$)/, async (r) => {
+    const res = await r.fetch(), src = await res.text();
+    r.fulfill({ response: res, body: src.replace('export function autoSupport(', 'function autoSupport0(') +
+      "\nexport function autoSupport(...a) { const x = new XMLHttpRequest(); x.open('GET', '/__probe-fail', false); x.send(); if (x.responseText === '1') throw new Error('probe says fail'); return autoSupport0(...a); }\n" });
+  });
+  const ps = await sctx.newPage();
+  await ps.goto(url, { waitUntil: 'load' });
+  await ps.waitForFunction(() => /sets, updated/.test(document.getElementById('datainfo').textContent), null, { timeout: 60000 });
+  await ps.fill('#setnum', SET);
+  const rowsNow = async () => { await ps.click('#go'); await waitBuilt(ps, 'support probe'); return ps.$$eval('#rows tr', (trs) => trs.map((tr) => tr.textContent)); };
+  const f1 = await rowsNow();
+  failNow = '0';
+  const f2 = await rowsNow();
+  const bad = (rows) => rows.filter((t) => /support check failed/.test(t)).length;
+  check(f1.length > 0 && bad(f1) > 0 && f1.every((t) => !/support check failed/.test(t) || /probe says fail/.test(t)), `support probe, build 1: ${bad(f1)} of ${f1.length} rows say the worker's check failed ("probe says fail")`);
+  check(f2.length === f1.length && bad(f2) === 0, `support probe, build 2 of the same set: ${bad(f2)} of ${f2.length} rows still failed (want 0: a failure is not remembered)`);
+  await sctx.close();
 }
 try {
   if (MODE === 'phone') await phoneChecks(); else {
@@ -210,7 +344,7 @@ try {
   page.on('response', (r) => { if (r.status() >= 400 && !probe(r.url())) errors.push(`HTTP ${r.status()}: ${r.url()}`); });
   const text = (sel) => page.textContent(sel).then((t) => t.trim());
   const view = () => page.locator('#viewport canvas').screenshot();
-  const differ = (a, b) => Buffer.compare(a, b) !== 0;
+  const differ = (a, b, pg = page) => pixelsDiffer(pg, a, b);
 
   async function build(pg = page, limit = 20 * 60000) {
     const t0 = Date.now(), text = (sel) => pg.textContent(sel).then((t) => t.trim());
@@ -267,18 +401,31 @@ try {
   check(!(await page.isVisible('#viewnote')), 'empty-plate note hidden once plates are shown');
   await page.waitForTimeout(500);
   const first = await view();
-  check(differ(empty, first), '3D view shows the first plate (differs from the empty bed)');
+  check(await differ(empty, first), '3D view shows the first plate (differs from the empty bed)');
   await page.locator('#platetabs button').nth(1).click();
   await page.waitForTimeout(500);
   const second = await view();
-  check(await page.locator('#platetabs button').nth(1).getAttribute('aria-pressed') === 'true' && differ(first, second), 'clicking the second plate tab selects it and changes the view');
+  check(await page.locator('#platetabs button').nth(1).getAttribute('aria-pressed') === 'true' && await differ(first, second), 'clicking the second plate tab selects it and changes the view');
   // the view is drawn only on change (no constant redraw): dragging must still turn it
   const cb = await page.locator('#viewport canvas').boundingBox();
   await page.mouse.move(cb.x + cb.width / 2, cb.y + cb.height / 2); await page.mouse.down();
   await page.mouse.move(cb.x + cb.width / 2 + 150, cb.y + cb.height / 2 + 40, { steps: 8 }); await page.mouse.up();
   await page.waitForTimeout(800);
-  check(differ(second, await view()), 'dragging the 3D view turns it');
+  check(await differ(second, await view()), 'dragging the 3D view turns it');
   const A = await download('number');
+  // sw.js is registered by a stamped (published) site: the checks above and below (except sections 9-10) run with it
+  // looking after requests; the plain checkout must register none
+  const controlled = await page.waitForFunction(() => !!navigator.serviceWorker?.controller, null, { timeout: 15000 }).then(() => true, () => false);
+  check(controlled, 'published site: the service worker controls the page, so the checks run with it active');
+  if (plainUrl) {
+    const pctx = await browser.newContext(), pp = await pctx.newPage();
+    await pp.goto(plainUrl, { waitUntil: 'load' });
+    const up = await pp.waitForFunction(() => document.documentElement.dataset.ready === '1', null, { timeout: 60000 }).then(() => true, () => false);
+    await pp.waitForTimeout(3000);
+    const regs = await pp.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length + (navigator.serviceWorker.controller ? 1 : 0));
+    check(up && regs === 0, `plain checkout (unstamped): the app starts (${up}) and registers no service worker (${regs})`);
+    await pctx.close();
+  }
   check(A.proj.plates.length === a.plates, `project has ${A.proj.plates.length} plates, page showed ${a.plates}`);
   check(A.proj.cfg.filament_colour.length === a.colours && A.proj.plates.every((p) => p.filaments.length === 1), `one filament per colour (${A.proj.cfg.filament_colour.join(' ')}), one per plate`);
   check(A.proj.cfg.layer_height === '0.2' && A.proj.cfg.enable_support === '0' && A.proj.scales.join() === '1', 'default settings: 0.2 mm layers, slicer supports off, scale 1');
@@ -372,7 +519,7 @@ try {
   const csv = path.join(OUT, 'list.csv');
   fs.writeFileSync(csv, 'Part,Color,Quantity,Is Spare\n3001,4,2,False\n3001,4,1,True\n3024,15,3,False\n');
   await page.setInputFiles('#file', csv);
-  await page.waitForFunction(() => document.getElementById('listtext').value.includes('Is Spare'), null, { timeout: 5000 }).catch(() => {});
+  await page.waitForFunction(() => document.getElementById('listtext').value.includes('Is Spare'), null, { timeout: 5000 }).catch(() => check(false, 'the chosen CSV file did not reach the parts list within 5 s'));
   const d = await build();
   check(d.parts === 5, `uploaded CSV without spares: ${d.parts} pieces (want 5)`);
   await page.check('#spares');
@@ -415,15 +562,20 @@ try {
   await page.click('[data-part="hollow"][data-fit="loose"]');
   check(/studs -0\.05 mm, underside -0\.05 mm/.test(await text('#fitnow')), 'fit reports adjust the settings: ' + (await text('#fitnow')));
   await page.click('#fit');
-  await page.waitForFunction(() => /Fit test ready/.test(document.getElementById('status').textContent), null, { timeout: 60000 }).catch(() => {});
+  await page.waitForFunction(() => /Fit test ready/.test(document.getElementById('status').textContent), null, { timeout: 60000 }).catch(() => check(false, 'the fit test was not ready within 60 s (no "Fit test ready" status)'));
   const F = await download('fit');
   check(F.proj.plates.length === 1 && F.proj.plates[0].objects === 2 && F.proj.cfg.xy_contour_compensation === '-0.05' && F.proj.cfg.xy_hole_compensation === '-0.05', `fit-test plate: ${F.proj.plates[0]?.objects} objects, contour ${F.proj.cfg.xy_contour_compensation}, hole ${F.proj.cfg.xy_hole_compensation}`);
   await slicedOk(F.file, F.proj, 'fit');
   await page.click('#fitreset');
   check(/Not tested yet/.test(await text('#fitnow')), 'fit reset');
+  // Sections 9-10 break the network on purpose (refused, stalled and missing files, broken workers, routes). With the
+  // service worker active, files it saved earlier would answer instead and the faults would never be met, and page
+  // routes do not see requests it handles; so they run in a context with service workers blocked. What the service
+  // worker itself does with refusals and failures is checked by audit/test_app.mjs.
+  const fctx = await browser.newContext({ acceptDownloads: true, viewport: { width: 1400, height: 900 }, serviceWorkers: 'block' });
   // 9. a part/support worker that fails to load: the build still ends and says so, and the next build gets working workers
   console.log('-- broken support worker, then a second list');
-  const p2 = await ctx.newPage();
+  const p2 = await fctx.newPage();
   const broken = (route) => route.fulfill({ contentType: 'text/javascript', headers: { 'Cache-Control': 'no-store' }, body: 'throw new Error("test: broken support worker");' });
   await p2.route('**/site_worker.js*', broken);
   await p2.goto(url, { waitUntil: 'load' });
@@ -445,7 +597,7 @@ try {
   await page.waitForTimeout(Math.max(0, failMs + 1000 - (Date.now() - loadedAt)));
   check(failMs > 0 && Date.now() - loadedAt > failMs && await page.isHidden('#loadfail'), `normal load: no load-failure message ${Math.round((Date.now() - loadedAt) / 1000)} s after loading (its timer: ${failMs / 1000 || 'not found'} s)`);
   for (const how of ['blocked', 'stalled']) {
-    const pg = await ctx.newPage();
+    const pg = await fctx.newPage();
     let met = 0;
     await pg.route('**/three.module.js', (route) => { met++; if (how === 'blocked') route.abort(); });   // stalled: never answered
     await pg.goto(url, { waitUntil: 'commit' });
@@ -458,12 +610,12 @@ try {
   {
     let met = 0;
     const once3 = (route) => { if (met++ === 0) route.abort(); else route.continue(); };
-    await ctx.route('**/three@*/+esm', once3);
-    const pg = await ctx.newPage();
+    await fctx.route('**/three@*/+esm', once3);
+    const pg = await fctx.newPage();
     await pg.goto(url, { waitUntil: 'load' });
     await pg.click('#tab-list'); await pg.fill('#listtext', '3001,4,1\n3003,4,1'); await pg.uncheck('#fins');
     const r = await build(pg, 180000).catch(unfinished);
-    await ctx.unroute('**/three@*/+esm', once3);
+    await fctx.unroute('**/three@*/+esm', once3);
     let empty = -1;
     if (r.dl) {
       const [d] = await Promise.all([pg.waitForEvent('download', { timeout: 60000 }), pg.click('#dl')]);
@@ -481,7 +633,7 @@ try {
     const clear = (f) => faults.splice(faults.indexOf(f), 1);
     // oneWorker: the page sees 2 cores, so it starts one worker and every part shares its loader
     const fresh = async (list, fins, oneWorker = false) => {
-      const pg = await ctx.newPage();
+      const pg = await fctx.newPage();
       if (oneWorker) await pg.addInitScript(() => Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 2 }));
       await pg.goto(url, { waitUntil: 'load' });
       await pg.waitForFunction(() => document.documentElement.dataset.ready === '1', null, { timeout: 60000 });
@@ -520,7 +672,7 @@ try {
       ext.restoreContext(); await new Promise((ok) => setTimeout(ok, 1500));
       return was && !gl.isContextLost();
     });
-    check(lostOk && !differ(v0, await pg.locator('#viewport canvas').screenshot()), `GPU context lost and restored (${lostOk ? 'happened' : 'not emulated'}): the view is drawn as before`);
+    check(lostOk && !await differ(v0, await pg.locator('#viewport canvas').screenshot(), pg), `GPU context lost and restored (${lostOk ? 'happened' : 'not emulated'}): the view is drawn as before`);
     await pg.close();
 
     // one worker, so both parts share one loader; 3001's sub-file answers 404 late (1.5 s). Both orders: with 3001
@@ -547,7 +699,7 @@ try {
     console.log('-- a worker goes away with jobs waiting');
     {
       let served = 0, bad = 0;
-      const pg = await ctx.newPage();
+      const pg = await fctx.newPage();
       await pg.addInitScript(() => { Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 3 }); Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 }); });
       await pg.route('**/parts.js*', async (route) => {
         if (served++ !== 1) return route.continue();
@@ -574,6 +726,8 @@ try {
     check(f.hits === 12 && /^Done/.test(r.status) && !r.rows.some((x) => /failed/.test(x[4])), `library 503 x${f.hits}: still builds (${rowsSay(r)})`);
     await pg.close();
   }
+
+  await fctx.close();
 
   // phone width: no sideways scrolling
   await page.setViewportSize({ width: 390, height: 844 });
