@@ -84,6 +84,7 @@ jobs:
           QUICK_SETS: '1'   # sets 10696 and 11374: every part resolves in the library; full builds run on the PC
         run: |
           node audit/test_loading.mjs
+          node audit/test_dimensions.mjs
           node audit/test_supports_big.mjs
           node audit/test_fins_failure.mjs
           node audit/test_listing.mjs
