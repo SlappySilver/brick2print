@@ -155,7 +155,8 @@ let stampedSeen = 0;
 const watchStamps = (pg) => pg.on('request', (r) => {
   const u = new URL(r.url());
   if (!r.url().startsWith(url) || !/\.(js|json)$/.test(u.pathname) || u.pathname.includes('/vendor/')) return;
-  if (u.searchParams.get('v')) stampedSeen++; else unstamped.add(u.pathname);
+  // the library's file list is stamped with the library release (?lib=, written by scripts/list_ldraw.mjs), not the commit
+  if (u.searchParams.get('v') || (u.pathname.endsWith('/ldraw/files.json') && u.searchParams.get('lib'))) stampedSeen++; else unstamped.add(u.pathname);
 });
 async function phoneChecks() {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, acceptDownloads: true,
@@ -295,7 +296,7 @@ async function phoneChecks() {
   if (await listHas('3001,4,1', 'phone, dropped file')) check(d7.anyway && !await p3.isVisible('#anyway'), 'phone, a list dropped on the page: #anyway is hidden');
   // limits.js with no memory figure, as the page itself calls it (default: the live pointer:coarse query): this phone is coarse
   await p3.evaluate(() => { window.__dm = 0; });
-  check(await p3.evaluate(() => import('./limits.js').then((m) => matchMedia('(pointer:coarse)').matches && m.memoryForPageMB(navigator) === 1536)), 'phone, no memory figure, coarse pointer: limits.js takes it as a 3 GB phone (1536 MB for the page)');
+  check(await p3.evaluate(() => import([...performance.getEntriesByType('resource')].map((e) => e.name).find((n) => /\/limits\.js/.test(n)) || './limits.js').then((m) => matchMedia('(pointer:coarse)').matches && m.memoryForPageMB(navigator) === 1536)), 'phone, no memory figure, coarse pointer: limits.js takes it as a 3 GB phone (1536 MB for the page)');
   await small.close(); await ctx.close();
   // A touch-screen laptop: touch points but a fine pointer, no memory figure (Safari/Firefox give none): a PC, 8 GB
   // (touch points set by script: Playwright's hasTouch also makes the pointer coarse, which a touch laptop's trackpad is not)
@@ -303,7 +304,7 @@ async function phoneChecks() {
   const pl = await lap.newPage();
   await pl.addInitScript(() => { Object.defineProperty(navigator, 'deviceMemory', { get: () => undefined }); Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 10 }); });
   await pl.goto(url, { waitUntil: 'load' });
-  const lr = await pl.evaluate(() => import('./limits.js').then((m) => ({ touch: navigator.maxTouchPoints, coarse: matchMedia('(pointer:coarse)').matches, mb: m.memoryForPageMB(navigator), w: m.workerCount({ ...navigator, hardwareConcurrency: 8, maxTouchPoints: navigator.maxTouchPoints }) })));
+  const lr = await pl.evaluate(() => import([...performance.getEntriesByType('resource')].map((e) => e.name).find((n) => /\/limits\.js/.test(n)) || './limits.js').then((m) => ({ touch: navigator.maxTouchPoints, coarse: matchMedia('(pointer:coarse)').matches, mb: m.memoryForPageMB(navigator), w: m.workerCount({ ...navigator, hardwareConcurrency: 8, maxTouchPoints: navigator.maxTouchPoints }) })));
   check(lr.touch > 0 && !lr.coarse && lr.mb === 4096 && lr.w === 4, `touch laptop (${lr.touch} touch points, fine pointer, no memory figure): ${lr.mb} MB for the page, ${lr.w} workers of 8 cores (want 4096, 4)`);
   await lap.close();
   // A failed support check is never remembered (app.js: s.failed): supports.js is served wrapped so autoSupport throws while
